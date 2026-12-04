@@ -24,20 +24,29 @@ llama_cpp_image_ref: >-
      else llama_cpp_image_repo ~ ':' ~ llama_cpp_image_tag }}
 
 # --- Service mode -------------------------------------------------------------
-# Two separate llama.cpp services, one per model (split from the 2026-11
+# Four separate llama.cpp services, one per model (split from the 2026-11
 # router mode that served both on one port):
-#   llama-cpp  qwen3.8-27b  chat (OpenAI endpoints), :8000
-#   kev-4b     Kev-4B       decision model, native POST /v1/systemone
-#                           (TypeSafe System 1), :8003
-# Each service is its own container and systemd unit; both use the same
-# ROCm/HIP image, the same GPU and the shared {{ llama_cpp_home }}.
+#   llama-cpp    qwen3.8-27b  chat (OpenAI endpoints), :8000
+#   kev-4b       Kev-4B       decision model, native POST /v1/systemone
+#                            (TypeSafe System 1), :8003
+#   qwen3-5      Qwen3.5-4B   small chat + vision model (OpenAI endpoints), :8004
+#   qwen4-35b    Qwen4-35B-A3B MoE chat + vision model (OpenAI endpoints), :8006
+# Each service is its own container and systemd unit; all four use the same
+# ROCm/HIP image and shared {{ llama_cpp_home }}. llama-cpp, qwen3-5 and
+# qwen4-35b all use the GPU; Ansible starts only llama_cpp_active_service and
+# stops the other GPU services. kev-4b is a CPU-only decision endpoint and
+# stays available.
 # /v1/systemone landed in llama.cpp build b11361 (PR ggml-org/llama.cpp#29818);
 # decision models are identified by GGUF metadata ({arch}.decision.type), so the
 # chat model alone cannot answer them -- a decision model must be served too.
-# Oldest llama.cpp build with /v1/systemone; the image task pulls a refresh if
-# the local image predates it. The server-rocm tag is rolling, so a fresh pull
-# is enough -- no tag change needed.
-llama_cpp_min_build: 11361
+# Oldest llama.cpp build any service in this playbook needs; the image task
+# pulls a refresh if the local image predates it. The server-rocm tag is
+# rolling, so a fresh pull is enough -- no tag change needed. The floor is the
+# Qwen4 (qwen4exp) architecture support the qwen4-35b service needs
+# (ggml-org/llama.cpp#33626, merged 2026-12-03 -> b12958). It also covers
+# /v1/systemone for kev-4b (ggml-org/llama.cpp#29818, b11361) and the qwen35
+# architecture for qwen3-5 (ggml-org/llama.cpp#19468, merged 2026-02-10).
+llama_cpp_min_build: 12958
 
 # --- Host paths and service identity ----------------------------------------
 # llama-cpp service (chat model; keeps the original name and port).
@@ -46,6 +55,14 @@ llama_cpp_service_name: llama-cpp
 # kev-4b service (decision model; second container on its own port).
 llama_cpp_kev_service_name: kev-4b
 llama_cpp_kev_container_name: kev-4b
+# qwen3-5 service (Qwen3.5-4B small chat + vision model; third container on
+# its own port).
+llama_cpp_qwen35_service_name: qwen3-5
+llama_cpp_qwen35_container_name: qwen3-5
+# qwen4-35b service (Qwen4-35B-A3B MoE chat + vision model; fourth container
+# on its own port). :8005 belongs to the inkling playbook.
+llama_cpp_qwen435_service_name: qwen4-35b
+llama_cpp_qwen435_container_name: qwen4-35b
 llama_cpp_home: /opt/llama-cpp
 llama_cpp_models_dir: "{{ llama_cpp_home }}/models"
 # Weights live in a per-model subdirectory (directory name = served id). Each
@@ -56,6 +73,8 @@ llama_cpp_served_dir: "{{ llama_cpp_models_dir }}/served"
 llama_cpp_container_models_dir: /models
 llama_cpp_container_model_dir: "{{ llama_cpp_container_models_dir }}/served/{{ llama_cpp_served_model_name }}"
 llama_cpp_kev_container_model_dir: "{{ llama_cpp_container_models_dir }}/served/{{ llama_cpp_decision_model_name }}"
+llama_cpp_qwen35_container_model_dir: "{{ llama_cpp_container_models_dir }}/served/{{ llama_cpp_qwen35_served_model_name }}"
+llama_cpp_qwen435_container_model_dir: "{{ llama_cpp_container_models_dir }}/served/{{ llama_cpp_qwen435_served_model_name }}"
 
 # --- Docker ------------------------------------------------------------------
 # Shared with the vllm role. If both roles run on the same fresh host, either
@@ -82,8 +101,9 @@ llama_cpp_device_group_users:
   - matthew
 
 # --- Model --------------------------------------------------------------------
-# unsloth/Qwen3.8-27B-GGUF, UD-Q8_K_XL (Unsloth "Dynamic" quant), with the
-# separate Q4_0 MTP draft head. Per
+# unsloth/Qwen3.8-27B-GGUF, UD-Q4_K_XL (Unsloth "Dynamic" quant), with the
+# separate Q4_0 MTP draft head. (Downgraded from UD-Q8_K_XL on 2026-11-22 to
+# halve the weights' memory footprint; quality trade-off accepted.) Per
 # https://unsloth.ai/docs/models/qwen3.8#run-qwen3.8-in-llama.cpp -- that
 # guide's build-from-source instructions are for a bare CUDA box; we use the
 # equivalent official Docker image instead, consistent with how this repo runs
@@ -112,19 +132,18 @@ llama_cpp_device_group_users:
 #
 # MTP is enabled through llama.cpp's native draft-mtp path. Keep the draft
 # head at Q4_0 to limit its additional memory use; the server verifies the
-# proposed tokens against the UD-Q8_K_XL target model.
+# proposed tokens against the UD-Q4_K_XL target model.
 #
-# The Q8 target is about 31.46 GB on disk; no Q8+MTP benchmark has been
-# recorded yet. Generation is expected to be more memory-bandwidth-bound than
-# the smaller quants, so measure after deployment. The configuration uses
-# --ctx-size 262144, with model load time dependent on storage speed.
+# The Q4 target is about 17.7 GB on disk; the pre-MTP decode benchmark above
+# for UD-Q4_K_XL (~12.0 tok/s) is the expectation baseline. The configuration
+# uses --ctx-size 262144, with model load time dependent on storage speed.
 # --ctx-size 262144, model load ~5s (no torch.compile/CUDA-graph warmup step
 # the way vLLM has -- llama.cpp starts serving almost immediately).
 llama_cpp_model_repo: "unsloth/Qwen3.8-27B-GGUF"
 # Weights live in a per-model subdirectory (directory name = served id); the
 # unit names the files inside it explicitly. Top-level files in the models dir
 # (retired flat quants, the thinkingcap/ subdirectory) are not mounted.
-llama_cpp_model_file: "Qwen3.8-27B-UD-Q8_K_XL.gguf"
+llama_cpp_model_file: "Qwen3.8-27B-UD-Q4_K_XL.gguf"
 llama_cpp_model_url: "https://huggingface.co/{{ llama_cpp_model_repo }}/resolve/main/{{ llama_cpp_model_file }}"
 llama_cpp_model_draft_file: "mtp-Qwen3.8-27B-Q4_0.gguf"
 llama_cpp_model_draft_url: "https://huggingface.co/{{ llama_cpp_model_repo }}/resolve/main/MTP/{{ llama_cpp_model_draft_file }}"
@@ -160,6 +179,92 @@ llama_cpp_decision_model_name: "kev-4b"
 llama_cpp_decision_model_dir: "{{ llama_cpp_served_dir }}/{{ llama_cpp_decision_model_name }}"
 # Decision prompts are short; 8k keeps KV small (same rationale as knowline).
 llama_cpp_decision_ctx_size: 8192
+# Keep Kev-4B on CPU; llama.cpp's --gpu-layers 0 disables GPU offload.
+llama_cpp_kev_gpu_layers: 0
+
+# --- Qwen3.5-4B model (served by the qwen3-5 service) --------------------------
+# unsloth/Qwen3.5-4B-GGUF, UD-Q4_K_XL (Unsloth "Dynamic" quant), plus the
+# separate F16 vision projector (mmproj) for image input. The GGUF carries
+# the `qwen35` architecture (Gated DeltaNet + Gated Attention hybrid, 262144
+# native context, image-text-to-text). llama.cpp supports qwen35 dense + MoE,
+# text and vision, since ggml-org/llama.cpp#19468 (merged 2026-02-10); the
+# llama_cpp_min_build gate above is far newer, so no extra build floor here.
+#
+# Unlike Qwen3.8-27B, this repo publishes no separate MTP draft head, so the
+# service runs without --model-draft / speculative decoding.
+#
+# The Qwen3.5 Small-series (0.8B/2B/4B/9B) chat template disables thinking by
+# default. llama_cpp_qwen35_reasoning maps to llama-server's
+# --reasoning on|off -- the current replacement for the deprecated
+# --chat-template-kwargs '{"enable_thinking":...}' (ignored since b8322).
+# Keep it "off" to match the model default; set "on" to force the thinking
+# path at server level.
+llama_cpp_qwen35_model_repo: "unsloth/Qwen3.5-4B-GGUF"
+llama_cpp_qwen35_model_file: "Qwen3.5-4B-UD-Q4_K_XL.gguf"
+llama_cpp_qwen35_model_url: "https://huggingface.co/{{ llama_cpp_qwen35_model_repo }}/resolve/main/{{ llama_cpp_qwen35_model_file }}"
+llama_cpp_qwen35_model_mmproj_file: "mmproj-F16.gguf"
+llama_cpp_qwen35_model_mmproj_url: "https://huggingface.co/{{ llama_cpp_qwen35_model_repo }}/resolve/main/{{ llama_cpp_qwen35_model_mmproj_file }}"
+# Served model id (OpenAI `model` field); the host model directory is created
+# under this exact name (directory name = served id, like the other models).
+llama_cpp_qwen35_served_model_name: "qwen3.5-4b"
+llama_cpp_qwen35_model_dir: "{{ llama_cpp_served_dir }}/{{ llama_cpp_qwen35_served_model_name }}"
+# "on" | "off" -> llama-server --reasoning (thinking mode).
+llama_cpp_qwen35_reasoning: "off"
+# Native context is 262144 (extendable to ~1M via YaRN; not enabled here).
+# One GPU service runs at a time, so the full iGPU memory is available.
+llama_cpp_qwen35_ctx_size: 262144
+llama_cpp_qwen35_gpu_layers: "all"
+# --- Qwen4-35B-A3B model (served by the qwen4-35b service) ---------------------
+# unsloth/Qwen4-35B-A3B-GGUF, UD-Q8_K_XL (Unsloth "Dynamic" quant), plus the
+# separate F16 vision projector (mmproj). The GGUF is the `qwen4exp`
+# architecture (hybrid Gated DeltaNet + sparse-attention MoE: 35B params, 3B
+# active, 256 experts / 8 routed + 1 shared active, 1M native context,
+# image-text-to-text); llama.cpp supports it since
+# ggml-org/llama.cpp#33626 (merged 2026-12-03, b12958) -- hence the
+# llama_cpp_min_build floor above.
+#
+# Per https://unsloth.ai/docs/models/qwen4, the quant is two shards:
+#   shard 1  model weights + the embedded MTP head (BF16, ~1.72 GB here)
+#   shard 2  the per-layer n-gram "engram" table (20.5B values, Q8_0 here,
+#            21.8 GB) -- required by the model; llama.cpp loads it
+#            automatically when pointed at shard 1
+# The MTP head is embedded in every Qwen4 quant (no separate MTP file, no
+# --model-draft): `--spec-type draft-mtp` alone enables speculative decoding;
+# unsloth measures ~1.3x decode and recommends draft depth 2.
+#
+# Memory layout on hal (64 GiB GPU carveout + ~61 GB system RAM): shard 1
+# (40.5 GB) + KV + compute buffers go to the iGPU; `-ot per_layer_token_embd=CPU`
+# keeps the 21.8 GB engram table in system RAM (mmap'd, read on demand via
+# `--lazy-mode on`) instead of the GPU -- it is a lookup table and does not
+# sit in the GPU compute path.
+llama_cpp_qwen435_model_repo: "unsloth/Qwen4-35B-A3B-GGUF"
+llama_cpp_qwen435_model_file: "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"
+llama_cpp_qwen435_model_url: "https://huggingface.co/{{ llama_cpp_qwen435_model_repo }}/resolve/main/UD-Q8_K_XL/{{ llama_cpp_qwen435_model_file }}"
+# Shard 2: the engram n-gram table (Q8_0). The repo's engram/ folder offers
+# the same table at other precisions (e.g. the lossless BF16 or 11.5 GB
+# IQ4_NL variants) for swapping via --ple or file replacement if a different
+# table is ever wanted.
+llama_cpp_qwen435_model_table_file: "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
+llama_cpp_qwen435_model_table_url: "https://huggingface.co/{{ llama_cpp_qwen435_model_repo }}/resolve/main/UD-Q8_K_XL/{{ llama_cpp_qwen435_model_table_file }}"
+# Vision projector (mmproj) -- enables image input.
+llama_cpp_qwen435_model_mmproj_file: "mmproj-F16.gguf"
+llama_cpp_qwen435_model_mmproj_url: "https://huggingface.co/{{ llama_cpp_qwen435_model_repo }}/resolve/main/{{ llama_cpp_qwen435_model_mmproj_file }}"
+# Served model id (OpenAI `model` field); the host model directory is created
+# under this exact name (directory name = served id, like the other models).
+llama_cpp_qwen435_served_model_name: "qwen4-35b-a3b"
+llama_cpp_qwen435_model_dir: "{{ llama_cpp_served_dir }}/{{ llama_cpp_qwen435_served_model_name }}"
+# Qwen4 defaults to thinking mode (reasoning_effort=high, preserve_thinking
+# on) in its chat template; "on" forces that path at server level. "off"
+# disables thinking (the model card then wants different sampling settings).
+llama_cpp_qwen435_reasoning: "on"
+# Unsloth's recommended draft depth for Qwen4 (depths 3-4 measured slower).
+llama_cpp_qwen435_spec_draft_n_max: 2
+# Native context is 1,048,576, but KV stays small (linear attention + only
+# 1/4 sparse-attention layers), so 262144 matches the other GPU services and
+# can be raised if needed.
+llama_cpp_qwen435_ctx_size: 262144
+llama_cpp_qwen435_gpu_layers: "all"
+
 # Native context is 262144 (extendable to 1M via YaRN; not enabled here).
 llama_cpp_ctx_size: 262144
 llama_cpp_gpu_layers: "all"
@@ -169,12 +274,19 @@ llama_cpp_flash_attn: "auto"
 llama_cpp_reasoning_format: "deepseek"
 
 # --- Server -------------------------------------------------------------------
-# One port per service. :8001 is laya.cpp, :8002 knowline, :8010 thinkingcap.
+# Select which GPU chat model Ansible should run. kev-4b remains available
+# independently on CPU. Switching this value and rerunning stops/disables the
+# other GPU service, avoiding concurrent model loads.
+llama_cpp_active_service: "llama-cpp"
+# One port per service. :8001 is laya.cpp, :8002 knowline, :8005 inkling,
+# :8010 thinkingcap.
 llama_cpp_bind_host: "0.0.0.0"
 llama_cpp_port: 8000
 llama_cpp_kev_port: 8003
+llama_cpp_qwen35_port: 8004
+llama_cpp_qwen435_port: 8006
 # If set, clients must send `Authorization: Bearer <key>`. Empty = open on LAN
-# (same posture as the vllm role). Applied to both services.
+# (same posture as the vllm role). Applied to all services.
 llama_cpp_api_key: ""
 
 # Appended verbatim to each llama-server command line, after the flags the
@@ -185,10 +297,14 @@ llama_cpp_extra_args:
 # --- Preflight ------------------------------------------------------------
 # Image is tiny compared to vLLM's; the model weights dominate.
 llama_cpp_image_disk_gb: 2
-# Target (31.46 GB) + MTP draft head (1.37 GB) + mmproj (0.885 GB), rounded up.
-llama_cpp_model_disk_gb: 36
+# Target (17.7 GB) + MTP draft head (1.37 GB) + mmproj (0.885 GB), rounded up.
+llama_cpp_model_disk_gb: 22
 # Kev-4B-Q4_K_M is 3.03 GB.
 llama_cpp_decision_model_disk_gb: 4
+# Qwen3.5-4B-UD-Q4_K_XL (2.91 GB) + mmproj-F16 (0.67 GB), rounded up.
+llama_cpp_qwen35_model_disk_gb: 4
+# Qwen4-35B-A3B-UD-Q8_K_XL shards (40.53 + 21.76 GB) + mmproj-F16 (0.90 GB).
+llama_cpp_qwen435_model_disk_gb: 64
 llama_cpp_disk_headroom_gb: 10
 
 # Open the API port with ufw, if ufw is installed and active. Same caveat as

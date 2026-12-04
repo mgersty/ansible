@@ -9,11 +9,20 @@ The llama.cpp playbooks expect Docker and a ROCm/HIP-enabled image; host ROCm
 userspace is provisioned separately. The playbooks do not install ROCm. The
 legacy vLLM playbook has its own containerized ROCm setup.
 
-**Current deployment: two llama.cpp (ROCm/HIP) services, one per model.**
-`llama-cpp` serves Qwen3.8-27B on `:8000` with the usual OpenAI endpoints
-(`qwen3.8-27b`); `kev-4b` serves the Kev-4B decision model on `:8003` with
-llama.cpp's native `POST /v1/systemone` typed-decision endpoint — see
-[Decision models via `/v1/systemone`](#decision-models-via-v1systemone). vLLM served a 30B model
+**Configured services: four llama.cpp models, with only one GPU model active
+at a time.** `llama-cpp` serves Qwen3.8-27B on the GPU at `:8000` with the
+usual OpenAI endpoints (`qwen3.8-27b`); `kev-4b` serves the Kev-4B decision
+model on CPU at `:8003` with llama.cpp's native `POST /v1/systemone`
+typed-decision endpoint — see
+[Decision models via `/v1/systemone`](#decision-models-via-v1systemone);
+`qwen3-5` serves Qwen3.5-4B (small chat + vision, `qwen3.5-4b`) on the GPU at
+`:8004` — see [Qwen3.5-4B via `qwen3-5.service`](#qwen35-4b-via-qwen3-5service);
+and `qwen4-35b` serves Qwen4-35B-A3B (35B MoE / 3B active, chat + vision,
+`qwen4-35b-a3b`) on the GPU at `:8006` — see
+[Qwen4-35B-A3B via `qwen4-35b.service`](#qwen4-35b-a3b-via-qwen4-35bservice).
+The playbook enables and starts only the selected GPU chat service via
+`llama_cpp_active_service` (default `llama-cpp`) and stops/disables the other
+GPU units. `kev-4b` remains separately available on CPU. vLLM served a 30B model
 here until 2026-09-05, when we hit a hardware ceiling with a follow-up model
 (below) and pivoted. Both playbooks are kept in this directory — see [Why we
 moved off vLLM](#why-we-moved-off-vllm) — but only run one engine at a time;
@@ -44,7 +53,7 @@ hal.server/
 ├── ansible.cfg                  # inventory + become_ask_pass (hal needs a sudo password)
 ├── inventory.yml                # hal -> 10.1.1.105, in the vllm, llama_cpp, laya_cpp, knowline, trocr groups
 ├── group_vars/
-│   ├── llama_cpp.yml            # current: image backend, models (chat + decision), ports, tunables
+│   ├── llama_cpp.yml            # current: image backend, models (chat + decision + Qwen3.5), ports, tunables
 │   ├── laya_cpp.yml             # laya.cpp: source pin, model revision, server args
 │   ├── knowline.yml             # KnowLine decision model: image, GGUF, server args
 │   └── vllm.yml                 # retired: kept for rollback, see below
@@ -53,16 +62,20 @@ hal.server/
 │       ├── Dockerfile           # laya.cpp CPU/Vulkan server image
 │       ├── entrypoint.sh        # preserves server defaults while accepting runtime flags
 │       └── README.md
-├── llama-cpp.yml                # current playbook (two services: chat + decision model)
+├── llama-cpp.yml                # current playbook (four selectable services: 2 chat + decision + Qwen3.5 + Qwen4)
 ├── systemone-example.sh         # curl example for POST /v1/systemone on kev-4b.service
 ├── laya.cpp.yml                 # laya.cpp (typed-decision model) build and service (superseded, see below)
 ├── knowline.yml                 # KnowLine-4B-Gen5.5 decision model (2nd llama.cpp container, :8002)
 ├── thinkingcap.yml              # ThinkingCap Qwen3.8-27B (2nd container, :8010); no inventory group currently
+├── inkling.yml                  # Inkling-2-Mini UD-Q4_K_XL + mmproj (separate container, :8005)
 ├── vllm.yml                     # retired playbook, still runnable
 ├── uninstall.yaml               # vLLM teardown (llama.cpp has no equivalent yet)
 └── templates/
     ├── llama-cpp.service.j2     # current: systemd unit wrapping `docker run` for the chat model (:8000)
     ├── kev-4b.service.j2        # systemd unit wrapping `docker run` for the Kev-4B decision model (:8003)
+    ├── qwen3-5.service.j2       # systemd unit wrapping `docker run` for Qwen3.5-4B (:8004)
+    ├── qwen4-35b.service.j2     # systemd unit wrapping `docker run` for Qwen4-35B-A3B (:8006)
+    ├── inkling.service.j2       # systemd unit wrapping `docker run` for Inkling-2-Mini (:8005)
     ├── knowline.service.j2      # KnowLine decision model: systemd unit wrapping `docker run`
     ├── vllm.service.j2          # retired
     └── vllm.env.j2              # retired
@@ -72,10 +85,17 @@ hal.server/
 
 ```bash
 cd hal.server
-ansible-playbook llama-cpp.yml -K          # -K because sudo on hal needs a password
+ansible-playbook llama-cpp.yml -K          # starts llama_cpp_active_service (default: llama-cpp)
+# Switch the active GPU model in group_vars/llama_cpp.yml, e.g.
+# llama_cpp_active_service: qwen3-5 or qwen4-35b,
+# then rerun to stop the current service and start the selected one.
 ansible-playbook laya.cpp.yml -K           # laya.cpp Vulkan build and service (superseded by /v1/systemone)
 ansible-playbook knowline.yml -K           # KnowLine-4B-Gen5.5 decision model on :8002
+ansible-playbook inkling.yml -K            # Inkling-2-Mini (UD-Q4_K_XL + mmproj) on :8005
 ```
+
+`inkling.yml` is a GPU service like `llama-cpp` and `qwen3-5` -- stop the
+active GPU chat service before starting it (see the section below).
 
 laya.cpp can also run as a plain Docker container instead of the native
 build (same port 8001, don't run both at once) — see
@@ -119,8 +139,10 @@ Notes:
 detail, backend-selection mechanics, and the HTTP endpoints.
 
 First run pulls the image (~310 MB, trivial next to vLLM's 47 GB) plus ~34 GB
-of target/MTP/mmproj weights and ~3 GB of decision-model weights, so budget
-time for the weights on a slow link. Re-runs skip each file if already
+of target/MTP/mmproj weights, ~3 GB of decision-model weights, ~4 GB of
+Qwen3.5-4B weights + mmproj, and ~63 GB of Qwen4-35B-A3B shards + mmproj, so
+budget time for the weights on a slow link (the 62.3 GB Qwen4 download alone
+is two 7200-second-budgeted transfers). Re-runs skip each file if already
 present.
 
 Useful tags:
@@ -145,8 +167,8 @@ one forward pass. Decision models are ordinary GGUFs flagged with
 `{arch}.decision.type` metadata, so the chat model cannot answer them; a
 decision model has to be loaded.
 
-`kev-4b.service` runs a second llama.cpp container (same image, same GPU,
-shared `/opt/llama-cpp` home) dedicated to the decision model: a classic
+`kev-4b.service` runs a second llama.cpp container (same image, no GPU device
+access, shared `/opt/llama-cpp` home) dedicated to the decision model: a classic
 single-model `llama-server` with `--model
 /models/served/kev-4b/Kev-4B-Q4_K_M.gguf --alias kev-4b --ctx-size 8192`,
 published on `:8003`. The chat model stays on `llama-cpp.service` (`:8000`)
@@ -156,6 +178,8 @@ exactly as before.
 |---|---|---|---|
 | `llama-cpp` | `:8000` | `qwen3.8-27b` (UD-Q8_K_XL + MTP draft + mmproj) | `/v1/chat/completions`, `/v1/completions`, … |
 | `kev-4b` | `:8003` | `kev-4b` (ggml-org/Kev-4B-GGUF, Q4_K_M, 3 GB, Apache-2.0) | `/v1/systemone` |
+| `qwen3-5` | `:8004` | `qwen3.5-4b` (unsloth/Qwen3.5-4B-GGUF, UD-Q4_K_XL + mmproj, ~3.6 GB, Apache-2.0) | `/v1/chat/completions`, `/v1/completions`, … |
+| `qwen4-35b` | `:8006` | `qwen4-35b-a3b` (unsloth/Qwen4-35B-A3B-GGUF, UD-Q8_K_XL 2 shards + mmproj, ~63 GB, Apache-2.0) | `/v1/chat/completions`, `/v1/completions`, … |
 
 Chat clients are unchanged: `llama-cpp` still answers `model: "qwen3.8-27b"`
 on `:8000`. Decision clients point at `:8003` and keep the `"model"` field at
@@ -164,10 +188,161 @@ the level of `state` — see `systemone-example.sh`. Other ggml decision models
 `llama_cpp_decision_model_*` in `group_vars/llama_cpp.yml` and re-running —
 the unit, directory and served id all follow those variables.
 
-Weights for both services live side by side in `/opt/llama-cpp/models/served/`
-(one subdirectory per model), so the split did not re-download anything; the
-retired flat quants and the `thinkingcap/` subdirectory in
-`/opt/llama-cpp/models/` are simply not mounted as `--model` by either unit.
+Weights for all services live side by side in `/opt/llama-cpp/models/served/`
+(one subdirectory per model), so adding a model downloads only its own files;
+the retired flat quants and the `thinkingcap/` subdirectory in
+`/opt/llama-cpp/models/` are simply not mounted as `--model` by any unit.
+
+## Qwen3.5-4B via `qwen3-5.service`
+
+`qwen3-5.service` runs a third llama.cpp container (same ROCm/HIP image, GPU
+device access, shared `/opt/llama-cpp` home) serving
+[unsloth/Qwen3.5-4B-GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF):
+`--model /models/served/qwen3.5-4b/Qwen3.5-4B-UD-Q4_K_XL.gguf --mmproj
+/models/served/qwen3.5-4b/mmproj-F16.gguf --alias qwen3.5-4b --ctx-size 262144
+--reasoning off`, published on `:8004`. It speaks the same OpenAI endpoints as
+`llama-cpp` — point a client at `:8004` with `model: "qwen3.5-4b"`.
+
+- **Architecture.** The GGUF is the `qwen35` architecture (Gated DeltaNet +
+  Gated Attention hybrid, 262144 native context, image-text-to-text). llama.cpp
+  supports it since
+  [ggml-org/llama.cpp#19468](https://github.com/ggml-org/llama.cpp/pull/19468)
+  (merged 2026-02-10), so the existing `llama_cpp_min_build` gate (b11361)
+  already covers it — no image or tag change is needed.
+- **Thinking mode.** Qwen3.5 Small-series models (0.8B/2B/4B/9B) disable
+  thinking by default in the chat template. `llama_cpp_qwen35_reasoning`
+  (default `off`) maps to llama-server's `--reasoning on|off`, the current
+  replacement for the deprecated
+  `--chat-template-kwargs '{"enable_thinking":...}'` (ignored since build
+  b8322). Set it to `on` to force the thinking path; `--reasoning-format
+  deepseek` puts thinking in `message.reasoning_content`.
+- **Vision.** Image input uses the separate F16 projector (`mmproj-F16.gguf`);
+  send `image_url` content in chat messages. The Qwen3.5 GGUFs do not work in
+  Ollama because of this separate-mmproj requirement; use llama.cpp-compatible
+  backends.
+- **No MTP.** The unsloth Qwen3.5-4B repo publishes no separate MTP draft head,
+  so this service runs without speculative decoding.
+- **One service at a time.** Set `llama_cpp_active_service: qwen3-5` in
+  `group_vars/llama_cpp.yml` and rerun `ansible-playbook llama-cpp.yml -K`.
+  The playbook enables and starts that unit and stops/disables the other GPU
+  unit, so both chat models are never loaded concurrently; `kev-4b` remains
+  available on CPU. Change it back to `llama-cpp` to
+  switch back. The 4B service alone fits comfortably with its full 262144
+  context.
+- **Swap quants by changing variables.** Other quants (e.g. `Q4_K_M`,
+  `UD-Q2_K_XL` for speed, `UD-Q8_K_XL` for quality) drop in by changing
+  `llama_cpp_qwen35_model_file` and `_url` and re-running — the unit, directory
+  and served id follow those variables.
+
+## Qwen4-35B-A3B via `qwen4-35b.service`
+
+`qwen4-35b.service` runs a fourth llama.cpp container (same ROCm/HIP image,
+GPU device access, shared `/opt/llama-cpp` home) serving
+[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+UD-Q8_K_XL:
+`--model /models/served/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
+--mmproj /models/served/qwen4-35b-a3b/mmproj-F16.gguf --alias qwen4-35b-a3b
+--ctx-size 262144 --spec-type draft-mtp --spec-draft-n-max 2 --reasoning on
+--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`, published on
+`:8006`. It speaks the same OpenAI endpoints as `llama-cpp` — point a client
+at `:8006` with `model: "qwen4-35b-a3b"`.
+
+- **Architecture.** Qwen4-35B-A3B (Qwen, Apache-2.0, released 2026-12-03) is a
+  35B-parameter mixture-of-experts model with 3B active per token (256
+  experts, 8 routed + 1 shared active), a hybrid Gated DeltaNet (linear
+  attention) + sparse-attention layout, a 1M native context window, and a
+  vision encoder (text/image input). The GGUF is the `qwen4exp`
+  architecture, supported in mainline llama.cpp since b12958
+  ([ggml-org/llama.cpp#33626](https://github.com/ggml-org/llama.cpp/pull/33626),
+  merged 2026-12-03) — `llama_cpp_min_build` was raised to that floor, so the
+  image task pulls a refresh of the rolling `server-rocm` tag if the local
+  image predates it.
+- **Two shards, one of them a lookup table.** The quant is split into a 40.5 GB
+  model shard (weights + embedded MTP head) and a 21.8 GB second shard that
+  holds only the per-layer n-gram "engram" table (20.5B values, Q8_0 in this
+  quant). llama.cpp loads shard 2 automatically when pointed at shard 1, so
+  the unit passes a single `--model`. The repo's `engram/` folder offers the
+  table at other precisions (lossless BF16 40.9 GB down to 11.5 GB IQ4_NL)
+  for swapping via `--ple` or file replacement; the table is read on demand,
+  not resident.
+- **Memory layout on hal (64 GiB GPU carveout + ~61 GB system RAM).** The model
+  shard, KV cache and compute buffers go to the iGPU; `-ot
+  per_layer_token_embd=CPU` keeps the 21.8 GB engram table in system RAM,
+  mmap'd and read on demand (`--load-mode mmap --lazy-mode on`, per the
+  [unsloth Qwen4 run guide](https://unsloth.ai/docs/models/qwen4)). This is
+  the largest model this box runs — watch the startup logs for ROCm OOM
+  before raising `--ctx-size`.
+- **MTP is embedded.** Every Qwen4 quant embeds the MTP head (BF16, ~1.72 GB
+  in UD-Q8_K_XL), so there is no separate MTP file and no `--model-draft` —
+  `--spec-type draft-mtp` alone enables speculative decoding, at unsloth's
+  recommended depth 2 (~1.3x decode in their measurements; depths 3–4 are
+  slower).
+- **Vision.** Image input uses the separate F16 projector
+  (`mmproj-F16.gguf`); send `image_url` content in chat messages.
+- **Thinking mode.** Qwen4 defaults to thinking mode (`reasoning_effort=high`,
+  `preserve_thinking` on) in its chat template. `llama_cpp_qwen435_reasoning`
+  (default `on`) maps to llama-server's `--reasoning on|off`; set `off` to
+  disable thinking (the model card then wants different sampling settings).
+  `--reasoning-format deepseek` puts thinking in
+  `message.reasoning_content`, like the other chat services.
+- **One GPU service at a time.** Set `llama_cpp_active_service: qwen4-35b` in
+  `group_vars/llama_cpp.yml` and rerun `ansible-playbook llama-cpp.yml -K`.
+  The playbook enables and starts that unit and stops/disables the other GPU
+  units (`llama-cpp`, `qwen3-5`), so no two GPU models are loaded
+  concurrently; `kev-4b` remains available on CPU.
+- **Swap quants by changing variables.** Other quants (e.g. `UD-Q4_K_XL` for
+  memory, the IQ-series for speed) drop in by changing
+  `llama_cpp_qwen435_model_file` / `_url` (both shards) and re-running — the
+  unit, directory and served id follow those variables.
+
+## Inkling-2-Mini via `inkling.service`
+
+`inkling.service` runs another llama.cpp container (same ROCm/HIP image, GPU
+device access, shared `/opt/llama-cpp` home) serving
+[unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF):
+`--model /models/inkling/Inkling-2-Mini-UD-Q4_K_XL.gguf --mmproj
+/models/inkling/mmproj-F16.gguf --alias inkling-2-mini --jinja --ctx-size
+262144 --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0`, published on `:8005`.
+It speaks the same OpenAI endpoints as `llama-cpp` — point a client at
+`:8005` with `model: "inkling-2-mini"`.
+
+- **Architecture.** Inkling 2 Mini (Thinking Machines, Apache-2.0, released
+  2026-11-20) is a 26.2B mixture-of-experts model with 3.4B active
+  parameters; the middle 12 of its 24 layers run three times on shared
+  weights, so about 5.4B parameters are active per token. It is natively
+  multimodal (text and image input, up to 1M context). The GGUF is the
+  `inkling2_loop` architecture, supported in mainline llama.cpp since b12600
+  ([ggml-org/llama.cpp#32694](https://github.com/ggml-org/llama.cpp/pull/32694),
+  merged 2026-11-20). The root files in the unsloth repo are in the mainline
+  layout, but builds before b12611
+  ([ggml-org/llama.cpp#32704](https://github.com/ggml-org/llama.cpp/pull/32704))
+  give wrong output on the looped passes (perplexity ~130 instead of ~7.65)
+  — `inkling.yml` checks the local image's build number and pulls a refresh
+  if it predates b12611. The existing `llama_cpp_min_build` gate (b11361)
+  covers the other services, so inkling carries its own floor.
+- **Vision.** Image input uses the separate F16 projector
+  (`mmproj-F16.gguf`); send `image_url` content in chat messages.
+- **Sampling.** The model card recommends temperature 1.0 with no
+  truncation; the unit sets those as the server-level defaults.
+- **No DSpark drafter.** The repo publishes optional DSpark drafters for
+  speculative decoding
+  ([ggml-org/llama.cpp#32218](https://github.com/ggml-org/llama.cpp/pull/32218),
+  merged 2026-11-24), but they are deliberately not enabled: the drafter
+  GGUF format tracks the exact PR head it was converted for, so a rolling
+  `server-rocm` image may reject it with a tensor-shape error, and the model
+  runs the same without one (measured speedup is only ~1.1–1.2x, and in some
+  configurations slower than none). Revisit once a verified image build is
+  known good.
+- **One GPU service at a time.** `inkling.service` uses the GPU, so stop the
+  active `llama-cpp` / `qwen3-5` / `thinkingcap` service before starting it
+  (`sudo systemctl stop llama-cpp`, or whichever GPU unit is running —
+  `systemctl is-active llama-cpp qwen3-5 thinkingcap` shows which). The
+  17.6 GB model plus its 262144 context fits the iGPU the same way the other
+  chat services do, but not alongside one of them.
+- **Swap quants by changing variables.** Other quants (`UD-Q3_K_XL` for
+  speed, `UD-Q8_K_XL` for quality, the IQ-series for memory) drop in by
+  changing `il_model_file` / `il_model_url` in `inkling.yml` and re-running —
+  the unit, directory and served id follow those variables.
 
 ## Laya and laya.cpp
 
@@ -210,8 +385,9 @@ same GPU, consider stopping llama.cpp while running laya.cpp workloads.
 ## How it runs
 
 systemd owns a foreground `docker run --rm` per service, so
-`systemctl status llama-cpp` / `systemctl status kev-4b` reflect the real
-container state and there is no detached container to drift out of sync:
+`systemctl status llama-cpp` / `systemctl status kev-4b` / `systemctl status
+qwen3-5` / `systemctl status qwen4-35b` reflect the real container state and
+there is no detached container to drift out of sync:
 
 ```
 ExecStartPre=-/usr/bin/docker rm -f llama-cpp   # clear a container left by an unclean stop
@@ -222,11 +398,13 @@ ExecStop=/usr/bin/docker stop --time 30 llama-cpp
 ```
 
 `kev-4b.service` is the same shape with `--model /models/served/kev-4b/Kev-4B-Q4_K_M.gguf
---alias kev-4b --ctx-size 8192`, published on `:8003`. Both mount
-`/opt/llama-cpp/models` at `/models` and share the image and GPU (≈31.5 GB +
-≈3 GB of weights fit the 64 GiB card comfortably). The playbook's verify step
-polls `/health` on both ports, checks each service's `/v1/models`, then probes
-`/v1/systemone` on `:8003`.
+--alias kev-4b --ctx-size 8192`, published on `:8003`. `qwen3-5.service` is
+configured with its model and mmproj on `:8004`; `qwen4-35b.service` with its
+two shards, mmproj and the engram-table offload on `:8006`. All mount
+`/opt/llama-cpp/models` at `/models` and share the image. `kev-4b` has
+`--gpu-layers 0` and runs on CPU; the playbook starts only the selected service
+and verifies its `/health` and `/v1/models` endpoints. When the active service
+is `kev-4b`, it also probes `/v1/systemone` on `:8003`.
 
 ## Measured on hal
 
@@ -294,6 +472,18 @@ curl http://10.1.1.105:8000/v1/models
 curl http://10.1.1.105:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"hello"}]}'
+
+# Qwen4-35B-A3B (its own port)
+curl http://10.1.1.105:8006/v1/models
+curl http://10.1.1.105:8006/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hello"}]}'
+
+# Inkling-2-Mini (its own port)
+curl http://10.1.1.105:8005/v1/models
+curl http://10.1.1.105:8005/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"inkling-2-mini","messages":[{"role":"user","content":"hello"}]}'
 
 # Typed decision (kev-4b service, its own port)
 curl http://10.1.1.105:8003/v1/systemone \

@@ -1,7 +1,7 @@
 ---
 # Install bottlecapai/ThinkingCap-Qwen3.8-27B-GGUF on hal, served by
 # llama.cpp (ROCm/HIP) in Docker -- the same stack as llama-cpp.yml, but a
-# separate container/service so the unsloth Qwen3.8-27B-UD-Q8_K_XL deployment
+# separate container/service so the unsloth Qwen3.8-27B-UD-Q4_K_XL deployment
 # keeps running untouched on :8000.
 #
 #   ansible-playbook thinkingcap.yml -K

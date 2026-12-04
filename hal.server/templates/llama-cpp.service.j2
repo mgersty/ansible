@@ -24,6 +24,7 @@ ExecStart=/usr/bin/docker run --rm --name {{ llama_cpp_container_name }} \
 {% endif %}    --alias {{ llama_cpp_served_model_name }} \
     --host 0.0.0.0 \
     --port 8080 \
+    --no-reasoning-preserve \
     --ctx-size {{ llama_cpp_ctx_size }} \
     --gpu-layers {{ llama_cpp_gpu_layers }} \
     --flash-attn {{ llama_cpp_flash_attn }} \

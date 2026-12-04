@@ -1,0 +1,53 @@
+{{ ansible_managed | comment }}
+[Unit]
+Description=llama.cpp OpenAI-compatible API server ({{ il_served_model_name }}, ROCm/HIP)
+Documentation=https://github.com/ggml-org/llama.cpp
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStartPre=-/usr/bin/docker rm -f {{ il_container_name }}
+
+ExecStart=/usr/bin/docker run --rm --name {{ il_container_name }} \
+    --device /dev/kfd \
+    --device {{ llama_cpp_render_node }} \
+{% for gid in il_device_gids %}    --group-add {{ gid }} \
+{% endfor %}    --publish {{ llama_cpp_bind_host }}:{{ il_port }}:8080 \
+    --volume {{ il_models_dir }}:{{ il_container_models_dir }} \
+    {{ il_image_ref }} \
+    --model {{ il_container_models_dir }}/{{ il_model_file }} \
+    --mmproj {{ il_container_models_dir }}/{{ il_model_mmproj_file }} \
+    --alias {{ il_served_model_name }} \
+    --host 0.0.0.0 \
+    --port 8080 \
+    --jinja \
+    --ctx-size {{ il_ctx_size }} \
+    --gpu-layers {{ il_gpu_layers }} \
+    --flash-attn {{ il_flash_attn }} \
+    --temp {{ il_temp }} \
+    --top-p {{ il_top_p }} \
+    --top-k {{ il_top_k }} \
+    --min-p {{ il_min_p }} \
+    --reasoning-format {{ il_reasoning_format }}{% if llama_cpp_api_key | length > 0 %} \
+    --api-key {{ llama_cpp_api_key }}{% endif %}{% for arg in llama_cpp_extra_args %} \
+    {{ arg }}{% endfor %}
+
+ExecStop=/usr/bin/docker stop --time 30 {{ il_container_name }}
+
+# 26B MoE (~5.4B effective active per token): cold load is a cold weight read
+# from disk plus ROCm allocation; 300s is generous headroom (same allowance
+# as the other units). This is a GPU service -- run only one GPU chat service
+# at a time (stop the active llama-cpp / qwen3-5 / thinkingcap unit first).
+TimeoutStartSec=300
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=15
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier={{ il_service_name }}
+
+[Install]
+WantedBy=multi-user.target

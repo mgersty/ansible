@@ -1,6 +1,6 @@
 {{ ansible_managed | comment }}
 [Unit]
-Description=llama.cpp decision-model API server ({{ llama_cpp_decision_model_name }} for POST /v1/systemone, ROCm/HIP)
+Description=llama.cpp decision-model API server ({{ llama_cpp_decision_model_name }} for POST /v1/systemone, CPU)
 Documentation=https://github.com/ggml-org/llama.cpp
 Requires=docker.service
 After=docker.service network-online.target
@@ -10,10 +10,7 @@ Wants=network-online.target
 Type=exec
 ExecStartPre=-/usr/bin/docker rm -f {{ llama_cpp_kev_container_name }}
 ExecStart=/usr/bin/docker run --rm --name {{ llama_cpp_kev_container_name }} \
-    --device /dev/kfd \
-    --device {{ llama_cpp_render_node }} \
-{% for gid in llama_cpp_device_gids %}    --group-add {{ gid }} \
-{% endfor %}    --publish {{ llama_cpp_bind_host }}:{{ llama_cpp_kev_port }}:8080 \
+    --publish {{ llama_cpp_bind_host }}:{{ llama_cpp_kev_port }}:8080 \
     --volume {{ llama_cpp_models_dir }}:{{ llama_cpp_container_models_dir }} \
     {{ llama_cpp_image_ref }} \
     --model {{ llama_cpp_kev_container_model_dir }}/{{ llama_cpp_decision_model_file }} \
@@ -21,7 +18,7 @@ ExecStart=/usr/bin/docker run --rm --name {{ llama_cpp_kev_container_name }} \
     --host 0.0.0.0 \
     --port 8080 \
     --ctx-size {{ llama_cpp_decision_ctx_size }} \
-    --gpu-layers {{ llama_cpp_gpu_layers }} \
+    --gpu-layers {{ llama_cpp_kev_gpu_layers }} \
     --flash-attn {{ llama_cpp_flash_attn }}{% if llama_cpp_api_key | length > 0 %} \
     --api-key {{ llama_cpp_api_key }}{% endif %}{% for arg in llama_cpp_extra_args %} \
     {{ arg }}{% endfor %}

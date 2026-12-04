@@ -1,14 +1,17 @@
 ---
-# Run llama.cpp (ROCm/HIP backend) on hal (AMD Strix Halo / gfx1151) as two
+# Run llama.cpp (ROCm/HIP backend) on hal (AMD Strix Halo / gfx1151) as four
 # Docker containers managed by systemd -- one service per model:
-#   llama-cpp  qwen3.8-27b chat model (OpenAI endpoints) on :8000
-#   kev-4b     Kev-4B decision model (native POST /v1/systemone) on :8003
+#   llama-cpp    qwen3.8-27b chat model (OpenAI endpoints) on :8000
+#   kev-4b       Kev-4B decision model (native POST /v1/systemone) on :8003
+#   qwen3-5      Qwen3.5-4B small chat + vision model (OpenAI endpoints) on :8004
+#   qwen4-35b    Qwen4-35B-A3B MoE chat + vision model (OpenAI endpoints) on :8006
 # The host supplies ROCm userspace and the kernel exposes /dev/kfd plus the
-# DRM render node(s).
+# DRM render node(s). llama-cpp, qwen3-5 and qwen4-35b all use the GPU; run
+# one GPU service at a time (stop the others before starting the new one).
 #
 #   ansible-playbook llama-cpp.yml -K
 
-- name: Deploy llama.cpp chat + decision services on gfx1151 (ROCm/HIP)
+- name: Deploy llama.cpp chat, decision and Qwen services on gfx1151 (ROCm/HIP)
   hosts: llama_cpp
   become: true
   gather_facts: true
@@ -26,6 +29,16 @@
     - name: Restart kev-4b
       ansible.builtin.systemd_service:
         name: "{{ llama_cpp_kev_service_name }}"
+        state: restarted
+
+    - name: Restart qwen3-5
+      ansible.builtin.systemd_service:
+        name: "{{ llama_cpp_qwen35_service_name }}"
+        state: restarted
+
+    - name: Restart qwen4-35b
+      ansible.builtin.systemd_service:
+        name: "{{ llama_cpp_qwen435_service_name }}"
         state: restarted
 
   tasks:
@@ -82,6 +95,31 @@
             path: "{{ llama_cpp_decision_model_dir }}/{{ llama_cpp_decision_model_file }}"
           register: preflight_decision_weights
 
+        - name: Check whether the Qwen3.5 model is already downloaded
+          ansible.builtin.stat:
+            path: "{{ llama_cpp_qwen35_model_dir }}/{{ llama_cpp_qwen35_model_file }}"
+          register: preflight_qwen35_weights
+
+        - name: Check whether the Qwen3.5 mmproj file is already downloaded
+          ansible.builtin.stat:
+            path: "{{ llama_cpp_qwen35_model_dir }}/{{ llama_cpp_qwen35_model_mmproj_file }}"
+          register: preflight_qwen35_mmproj_weights
+
+        - name: Check whether the Qwen4-35B-A3B model shard is already downloaded
+          ansible.builtin.stat:
+            path: "{{ llama_cpp_qwen435_model_dir }}/{{ llama_cpp_qwen435_model_file }}"
+          register: preflight_qwen435_weights
+
+        - name: Check whether the Qwen4-35B-A3B engram table shard is already downloaded
+          ansible.builtin.stat:
+            path: "{{ llama_cpp_qwen435_model_dir }}/{{ llama_cpp_qwen435_model_table_file }}"
+          register: preflight_qwen435_table_weights
+
+        - name: Check whether the Qwen4-35B-A3B mmproj file is already downloaded
+          ansible.builtin.stat:
+            path: "{{ llama_cpp_qwen435_model_dir }}/{{ llama_cpp_qwen435_model_mmproj_file }}"
+          register: preflight_qwen435_mmproj_weights
+
         - name: Compute the space still required
           ansible.builtin.set_fact:
             llama_cpp_required_gb: >-
@@ -92,6 +130,13 @@
                          or not preflight_mmproj_weights.stat.exists) else 0)
                   + ((llama_cpp_decision_model_disk_gb | default(0))
                      if (not preflight_decision_weights.stat.exists) else 0)
+                  + (llama_cpp_qwen35_model_disk_gb
+                     if (not preflight_qwen35_weights.stat.exists
+                         or not preflight_qwen35_mmproj_weights.stat.exists) else 0)
+                  + (llama_cpp_qwen435_model_disk_gb
+                     if (not preflight_qwen435_weights.stat.exists
+                         or not preflight_qwen435_table_weights.stat.exists
+                         or not preflight_qwen435_mmproj_weights.stat.exists) else 0)
                   + llama_cpp_disk_headroom_gb) | float }}
 
         - name: Fail if the disk cannot hold what is still missing
@@ -109,6 +154,15 @@
               {{ 'decision model ' ~ llama_cpp_decision_model_disk_gb ~ ' GB'
                  if (not preflight_decision_weights.stat.exists)
                  else 'decision model already present' }};
+              {{ 'qwen3.5 weights + mmproj ' ~ llama_cpp_qwen35_model_disk_gb ~ ' GB'
+                 if (not preflight_qwen35_weights.stat.exists
+                     or not preflight_qwen35_mmproj_weights.stat.exists)
+                 else 'qwen3.5 weights + mmproj already present' }};
+              {{ 'qwen4-35b shards + mmproj ' ~ llama_cpp_qwen435_model_disk_gb ~ ' GB'
+                 if (not preflight_qwen435_weights.stat.exists
+                     or not preflight_qwen435_table_weights.stat.exists
+                     or not preflight_qwen435_mmproj_weights.stat.exists)
+                 else 'qwen4-35b shards + mmproj already present' }};
               headroom {{ llama_cpp_disk_headroom_gb }} GB).
               sudo lvextend -l +100%FREE /dev/ubuntu-vg/ubuntu-lv && sudo resize2fs /dev/ubuntu-vg/ubuntu-lv
             success_msg: >-
@@ -228,6 +282,8 @@
         - "{{ llama_cpp_models_dir }}"
         - "{{ llama_cpp_model_dir }}"
         - "{{ llama_cpp_decision_model_dir }}"
+        - "{{ llama_cpp_qwen35_model_dir }}"
+        - "{{ llama_cpp_qwen435_model_dir }}"
 
     # -----------------------------------------------------------------------
     - name: Pull the llama.cpp image
@@ -247,11 +303,16 @@
           notify:
             - Restart llama-cpp
             - Restart kev-4b
+            - Restart qwen3-5
+            - Restart qwen4-35b
 
-        # /v1/systemone (decision models) landed in build b{{ llama_cpp_min_build }}
-        # (ggml-org/llama.cpp#29818). The server-rocm tag is rolling: if the
-        # image already on the host predates that build, pull the refresh --
-        # the kev-4b service needs it for POST /v1/systemone.
+        # The floor (b{{ llama_cpp_min_build }}) is the Qwen4 (qwen4exp)
+        # architecture support the qwen4-35b service needs
+        # (ggml-org/llama.cpp#33626, merged 2026-12-03); /v1/systemone for
+        # kev-4b (ggml-org/llama.cpp#29818) and the qwen35 architecture for
+        # qwen3-5 (ggml-org/llama.cpp#19468) landed far earlier. The
+        # server-rocm tag is rolling: if the image already on the host
+        # predates the floor, pull the refresh.
         - name: Report the build of the local image
           ansible.builtin.command: >-
             docker run --rm --entrypoint /app/llama-server
@@ -270,7 +331,7 @@
                  if (image_version.rc | default(1) == 0
                      and (image_version.stderr | default('')) is search('build [0-9]+')) else 0 }}
 
-        - name: Pull a refresh if the local image predates /v1/systemone
+        - name: Pull a refresh if the local image predates the build floor
           ansible.builtin.command: "docker pull {{ llama_cpp_image_ref }}"
           when: llama_cpp_image_build | int < llama_cpp_min_build | int
           changed_when: true
@@ -278,6 +339,8 @@
           notify:
             - Restart llama-cpp
             - Restart kev-4b
+            - Restart qwen3-5
+            - Restart qwen4-35b
 
     # -----------------------------------------------------------------------
     - name: Verify the container can reach the GPU
@@ -374,6 +437,52 @@
           register: decision_download
           notify: Restart kev-4b
 
+        - name: Download the Qwen3.5-4B weights and vision projector
+          ansible.builtin.get_url:
+            url: "{{ item.url }}"
+            dest: "{{ llama_cpp_qwen35_model_dir }}/{{ item.file }}"
+            owner: matthew
+            group: matthew
+            mode: "0644"
+            timeout: 3600
+          loop:
+            - url: "{{ llama_cpp_qwen35_model_url }}"
+              file: "{{ llama_cpp_qwen35_model_file }}"
+            - url: "{{ llama_cpp_qwen35_model_mmproj_url }}"
+              file: "{{ llama_cpp_qwen35_model_mmproj_file }}"
+          register: qwen35_download
+          notify: Restart qwen3-5
+
+        # UD-Q8_K_XL is 62.3 GB across two shards (model + embedded MTP head,
+        # then the engram table), so allow two hours per transfer; re-runs are
+        # free because get_url skips files that already exist. Pointing
+        # --model at shard 1 makes llama.cpp load shard 2 automatically.
+        - name: Download the Qwen4-35B-A3B model shard
+          ansible.builtin.get_url:
+            url: "{{ llama_cpp_qwen435_model_url }}"
+            dest: "{{ llama_cpp_qwen435_model_dir }}/{{ llama_cpp_qwen435_model_file }}"
+            owner: matthew
+            group: matthew
+            mode: "0644"
+            timeout: 7200
+          notify: Restart qwen4-35b
+
+        - name: Download the Qwen4-35B-A3B engram table shard and vision projector
+          ansible.builtin.get_url:
+            url: "{{ item.url }}"
+            dest: "{{ llama_cpp_qwen435_model_dir }}/{{ item.file }}"
+            owner: matthew
+            group: matthew
+            mode: "0644"
+            timeout: 7200
+          loop:
+            - url: "{{ llama_cpp_qwen435_model_table_url }}"
+              file: "{{ llama_cpp_qwen435_model_table_file }}"
+            - url: "{{ llama_cpp_qwen435_model_mmproj_url }}"
+              file: "{{ llama_cpp_qwen435_model_mmproj_file }}"
+          register: qwen435_download
+          notify: Restart qwen4-35b
+
     # -----------------------------------------------------------------------
     - name: Configure the systemd services
       tags: [service]
@@ -400,6 +509,28 @@
             - Reload systemd
             - Restart kev-4b
 
+        - name: Write the qwen3-5 (small chat + vision) unit file
+          ansible.builtin.template:
+            src: qwen3-5.service.j2
+            dest: "/etc/systemd/system/{{ llama_cpp_qwen35_service_name }}.service"
+            owner: root
+            group: root
+            mode: "0644"
+          notify:
+            - Reload systemd
+            - Restart qwen3-5
+
+        - name: Write the qwen4-35b (Qwen4-35B-A3B MoE chat + vision) unit file
+          ansible.builtin.template:
+            src: qwen4-35b.service.j2
+            dest: "/etc/systemd/system/{{ llama_cpp_qwen435_service_name }}.service"
+            owner: root
+            group: root
+            mode: "0644"
+          notify:
+            - Reload systemd
+            - Restart qwen4-35b
+
         - name: Remove the retired router-mode presets file
           # The 2026-11 router mode read /opt/llama-cpp/presets.ini; the two
           # per-model units do not. Inert once the units above are re-rendered,
@@ -411,14 +542,35 @@
         - name: Flush handlers so the services start with current config
           ansible.builtin.meta: flush_handlers
 
-        - name: Enable and start llama-cpp
+        # These units are alternatives, not concurrent workloads. Enable and
+        # start only the service selected by llama_cpp_active_service (default:
+        # existing llama-cpp); stop and disable the rest so they do not load
+        # another model now or automatically at boot.
+        - name: Validate selected llama.cpp service
+          ansible.builtin.assert:
+            that:
+              - llama_cpp_active_service in [llama_cpp_service_name, llama_cpp_qwen35_service_name, llama_cpp_qwen435_service_name]
+            fail_msg: >-
+              llama_cpp_active_service must be one of {{ llama_cpp_service_name }},
+              {{ llama_cpp_qwen35_service_name }} or {{ llama_cpp_qwen435_service_name }}.
+              kev-4b is verified separately
+              and remains a CPU-only auxiliary service.
+
+        - name: Enable and start selected GPU llama.cpp service
           ansible.builtin.systemd_service:
-            name: "{{ llama_cpp_service_name }}"
+            name: "{{ llama_cpp_active_service }}"
             enabled: true
             state: started
             daemon_reload: true
 
-        - name: Enable and start kev-4b
+        - name: Stop the other GPU llama.cpp services
+          ansible.builtin.systemd_service:
+            name: "{{ item }}"
+            enabled: false
+            state: stopped
+          loop: "{{ [llama_cpp_service_name, llama_cpp_qwen35_service_name, llama_cpp_qwen435_service_name] | reject('equalto', llama_cpp_active_service) | list }}"
+
+        - name: Keep the CPU decision service enabled and started
           ansible.builtin.systemd_service:
             name: "{{ llama_cpp_kev_service_name }}"
             enabled: true
@@ -446,22 +598,58 @@
           loop:
             - { port: "{{ llama_cpp_port }}", comment: "llama.cpp API" }
             - { port: "{{ llama_cpp_kev_port }}", comment: "kev-4b decision API" }
+            - { port: "{{ llama_cpp_qwen35_port }}", comment: "qwen3-5 API" }
+            - { port: "{{ llama_cpp_qwen435_port }}", comment: "qwen4-35b API" }
           when: ufw_status.rc == 0 and 'inactive' not in ufw_status.stdout
 
     # -----------------------------------------------------------------------
-    - name: Wait for the APIs to become healthy
+    - name: Wait for the active API to become healthy
       tags: [verify]
       block:
-        - name: Poll the llama-cpp (chat) health endpoint
+        - name: Select endpoint for the active service
+          ansible.builtin.set_fact:
+            llama_cpp_active_port: >-
+              {{ { llama_cpp_service_name: llama_cpp_port,
+                   llama_cpp_kev_service_name: llama_cpp_kev_port,
+                   llama_cpp_qwen35_service_name: llama_cpp_qwen35_port,
+                   llama_cpp_qwen435_service_name: llama_cpp_qwen435_port
+                 }[llama_cpp_active_service] }}
+            llama_cpp_active_model: >-
+              {{ { llama_cpp_service_name: llama_cpp_served_model_name,
+                   llama_cpp_kev_service_name: llama_cpp_decision_model_name,
+                   llama_cpp_qwen35_service_name: llama_cpp_qwen35_served_model_name,
+                   llama_cpp_qwen435_service_name: llama_cpp_qwen435_served_model_name
+                 }[llama_cpp_active_service] }}
+
+        - name: Poll the active service health endpoint
           ansible.builtin.uri:
-            url: "http://127.0.0.1:{{ llama_cpp_port }}/health"
+            url: "http://127.0.0.1:{{ llama_cpp_active_port }}/health"
             status_code: 200
-          register: chat_health
-          until: chat_health.status == 200
+          register: active_health
+          until: active_health.status == 200
           retries: 30
           delay: 5
 
-        - name: Poll the kev-4b (decision) health endpoint
+        - name: Wait for the active service model list
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ llama_cpp_active_port }}/v1/models"
+            headers: "{{ {'Authorization': 'Bearer ' + llama_cpp_api_key} if llama_cpp_api_key | length > 0 else {} }}"
+            return_content: true
+          register: active_models
+          until: active_models.status | default(0) == 200
+          retries: 60
+          delay: 5
+
+        - name: Assert the active service advertises its model
+          ansible.builtin.assert:
+            that:
+              - llama_cpp_active_model in active_models.json.data | map(attribute='id')
+            fail_msg: >-
+              {{ llama_cpp_active_service }} on :{{ llama_cpp_active_port }} advertised
+              {{ active_models.json.data | default([]) | map(attribute='id') | join(', ') }}
+              instead of {{ llama_cpp_active_model }}.
+
+        - name: Poll the kev-4b decision service health endpoint
           ansible.builtin.uri:
             url: "http://127.0.0.1:{{ llama_cpp_kev_port }}/health"
             status_code: 200
@@ -470,30 +658,23 @@
           retries: 30
           delay: 5
 
-        - name: List the models served by each service
+        - name: Wait for the kev-4b model list
           ansible.builtin.uri:
-            url: "http://127.0.0.1:{{ item.port }}/v1/models"
+            url: "http://127.0.0.1:{{ llama_cpp_kev_port }}/v1/models"
             headers: "{{ {'Authorization': 'Bearer ' + llama_cpp_api_key} if llama_cpp_api_key | length > 0 else {} }}"
             return_content: true
-          loop:
-            - { port: "{{ llama_cpp_port }}", id: "{{ llama_cpp_served_model_name }}" }
-            - { port: "{{ llama_cpp_kev_port }}", id: "{{ llama_cpp_decision_model_name }}" }
-          register: models
-          until: >-
-            models.results | map(attribute='status') | select('equalto', 200) | list | length
-            == models.results | length
+          register: decision_models
+          until: decision_models.status | default(0) == 200
           retries: 60
           delay: 5
 
-        - name: Assert each service advertises its model
+        - name: Assert kev-4b advertises its model
           ansible.builtin.assert:
             that:
-              - llama_cpp_served_model_name in models.results[0].json.data | map(attribute='id')
-              - llama_cpp_decision_model_name in models.results[1].json.data | map(attribute='id')
+              - llama_cpp_decision_model_name in decision_models.json.data | map(attribute='id')
             fail_msg: >-
-              Served models:
-              llama-cpp: {{ models.results[0].json.data | default([]) | map(attribute='id') | join(', ') }}
-              kev-4b: {{ models.results[1].json.data | default([]) | map(attribute='id') | join(', ') }}
+              kev-4b advertised {{ decision_models.json.data | default([]) | map(attribute='id') | join(', ') }}
+              instead of {{ llama_cpp_decision_model_name }}.
 
         - name: Probe /v1/systemone on the kev-4b service
           ansible.builtin.uri:
@@ -518,6 +699,7 @@
           register: systemone
           retries: 3
           delay: 5
+          when: llama_cpp_active_service == llama_cpp_kev_service_name
 
         - name: Assert the decision endpoint answered
           ansible.builtin.assert:
@@ -528,13 +710,8 @@
               - systemone.json.answers.route.choice in ['billing', 'shipping', 'technical']
             fail_msg: >-
               /v1/systemone did not return a typed answer: {{ systemone.json }}
+          when: llama_cpp_active_service == llama_cpp_kev_service_name
 
-        - name: Report the endpoints
+        - name: Report the active endpoint
           ansible.builtin.debug:
-            msg:
-              - "llama-cpp is serving: {{ models.results[0].json.data | map(attribute='id') | join(', ') }} (http://{{ ansible_host }}:{{ llama_cpp_port }}/v1)"
-              - "kev-4b is serving: {{ models.results[1].json.data | map(attribute='id') | join(', ') }} (http://{{ ansible_host }}:{{ llama_cpp_kev_port }}/v1)"
-              - >-
-                Decision model: POST /v1/systemone with "model":
-                "{{ llama_cpp_decision_model_name }}" (answered probe:
-                {{ systemone.json.answers.route.choice }})
+            msg: "{{ llama_cpp_active_service }} is serving {{ llama_cpp_active_model }} (http://{{ ansible_host }}:{{ llama_cpp_active_port }}/v1)"
