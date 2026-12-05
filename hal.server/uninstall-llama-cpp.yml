@@ -35,8 +35,16 @@
         - "{{ llama_cpp_qwen435_service_name | default('qwen4-35b') }}"
       notify: Reload systemd
 
-    # Model weights under /opt/llama-cpp/models/served/ are intentionally
-    # preserved so uninstalling the services does not delete large downloads.
+    - name: Remove only the model directories managed by this play
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ llama_cpp_model_dir }}"
+        - "{{ llama_cpp_decision_model_dir }}"
+        - "{{ llama_cpp_qwen35_model_dir }}"
+        - "{{ llama_cpp_qwen435_model_dir }}"
+      when: llama_cpp_remove_models | default(false) | bool
 
     - name: Remove managed firewall rules when firewall management is enabled
       community.general.ufw:

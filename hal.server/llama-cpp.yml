@@ -273,6 +273,15 @@
           changed_when: true
           notify: Restart llama-cpp
 
+        - name: Check whether each chat model file already exists
+          ansible.builtin.stat:
+            path: "{{ llama_cpp_model_dir }}/{{ item.file }}"
+          loop:
+            - { file: "{{ llama_cpp_model_file }}" }
+            - { file: "{{ llama_cpp_model_draft_file }}" }
+            - { file: "{{ llama_cpp_model_mmproj_file }}" }
+          register: chat_model_file_stats
+
         - name: Download the chat model weights
           ansible.builtin.get_url:
             url: "{{ item.url }}"
@@ -289,6 +298,9 @@
               file: "{{ llama_cpp_model_draft_file }}"
             - url: "{{ llama_cpp_model_mmproj_url }}"
               file: "{{ llama_cpp_model_mmproj_file }}"
+          loop_control:
+            extended: true
+          when: not chat_model_file_stats.results[ansible_loop.index0].stat.exists
           register: model_download
           notify: Restart llama-cpp
 
@@ -301,6 +313,7 @@
             mode: "0644"
             timeout: 3600
             force: false
+          when: not preflight_decision_weights.stat.exists
           register: decision_download
           notify: Restart kev-4b
 
@@ -318,14 +331,25 @@
               file: "{{ llama_cpp_qwen35_model_file }}"
             - url: "{{ llama_cpp_qwen35_model_mmproj_url }}"
               file: "{{ llama_cpp_qwen35_model_mmproj_file }}"
+          loop_control:
+            extended: true
+          when: >-
+            not (preflight_qwen35_weights.stat.exists
+                 if ansible_loop.index0 == 0
+                 else preflight_qwen35_mmproj_weights.stat.exists)
           register: qwen35_download
           notify: Restart qwen3-5
 
-        # UD-Q8_K_XL is 62.3 GB across two shards (model + embedded MTP head,
-        # then the engram table), so allow two hours per transfer; re-runs are
-        # free because get_url skips files that already exist. Pointing
-        # --model at shard 1 makes llama.cpp load shard 2 automatically.
+        # The model is split across two shards. Pointing --model at shard 1
+        # makes llama.cpp load shard 2 automatically. Check the destination
+        # first so existing files do not invoke get_url or contact Hugging Face.
+        - name: Check whether the Qwen4-35B-A3B model shard already exists
+          ansible.builtin.stat:
+            path: "{{ llama_cpp_qwen435_model_dir }}/{{ llama_cpp_qwen435_model_file }}"
+          register: qwen435_model_shard_stat
+
         - name: Download the Qwen4-35B-A3B model shard
+          when: not qwen435_model_shard_stat.stat.exists
           ansible.builtin.get_url:
             url: "{{ llama_cpp_qwen435_model_url }}"
             dest: "{{ llama_cpp_qwen435_model_dir }}/{{ llama_cpp_qwen435_model_file }}"
@@ -335,6 +359,16 @@
             timeout: 7200
             force: false
           notify: Restart qwen4-35b
+
+        - name: Check whether the Qwen4-35B-A3B engram table shard already exists
+          ansible.builtin.stat:
+            path: "{{ llama_cpp_qwen435_model_dir }}/{{ llama_cpp_qwen435_model_table_file }}"
+          register: qwen435_table_shard_stat
+
+        - name: Check whether the Qwen4-35B-A3B vision projector already exists
+          ansible.builtin.stat:
+            path: "{{ llama_cpp_qwen435_model_dir }}/{{ llama_cpp_qwen435_model_mmproj_file }}"
+          register: qwen435_mmproj_stat
 
         - name: Download the Qwen4-35B-A3B engram table shard and vision projector
           ansible.builtin.get_url:
@@ -350,6 +384,12 @@
               file: "{{ llama_cpp_qwen435_model_table_file }}"
             - url: "{{ llama_cpp_qwen435_model_mmproj_url }}"
               file: "{{ llama_cpp_qwen435_model_mmproj_file }}"
+          loop_control:
+            extended: true
+          when: >-
+            not (qwen435_table_shard_stat.stat.exists
+                 if ansible_loop.index0 == 0
+                 else qwen435_mmproj_stat.stat.exists)
           register: qwen435_download
           notify: Restart qwen4-35b
 
