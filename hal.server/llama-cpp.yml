@@ -281,6 +281,7 @@
             group: matthew
             mode: "0644"
             timeout: 3600
+            force: false
           loop:
             - url: "{{ llama_cpp_model_url }}"
               file: "{{ llama_cpp_model_file }}"
@@ -299,6 +300,7 @@
             group: matthew
             mode: "0644"
             timeout: 3600
+            force: false
           register: decision_download
           notify: Restart kev-4b
 
@@ -310,6 +312,7 @@
             group: matthew
             mode: "0644"
             timeout: 3600
+            force: false
           loop:
             - url: "{{ llama_cpp_qwen35_model_url }}"
               file: "{{ llama_cpp_qwen35_model_file }}"
@@ -330,6 +333,7 @@
             group: matthew
             mode: "0644"
             timeout: 7200
+            force: false
           notify: Restart qwen4-35b
 
         - name: Download the Qwen4-35B-A3B engram table shard and vision projector
@@ -340,6 +344,7 @@
             group: matthew
             mode: "0644"
             timeout: 7200
+            force: false
           loop:
             - url: "{{ llama_cpp_qwen435_model_table_url }}"
               file: "{{ llama_cpp_qwen435_model_table_file }}"
