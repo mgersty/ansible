@@ -5,9 +5,14 @@
 # laya "english" sits at 13.4). Fine-tune of Qwen3.5-4B (hybrid
 # linear/full-attention, multimodal), Apache-2.0.
 #
-# Runs as a SECOND llama.cpp container on hal, side by side with the
-# llama_cpp role (Qwen3.8-27B on :8000). Same Docker image, same ROCm/HIP
-# device passthrough; the container serves the GGUF on :8002.
+# Runs as a SECOND llama.cpp service on hal, side by side with the
+# llama_cpp role (Qwen3.8-27B on :8000). Same host-built llama.cpp
+# (ROCm/HIP) binary as the other services; the unit serves the GGUF on
+# :8002.
+#
+# knowline is a GPU alternative to the other chat services. Set
+# knowline_enabled: false (or -e knowline_enabled=false) to deploy the unit
+# without starting it -- useful while another GPU service holds the iGPU.
 #
 # Quant choice: Q4_K_S (2.5 GB) instead of Q4_K_M (2.65 GB) -- decision
 # workloads are latency-sensitive one-shot classifications, and the extra
@@ -22,19 +27,14 @@
 #   ansible-playbook knowline.yml -K
 # ---------------------------------------------------------------------------
 
-# --- Image ------------------------------------------------------------------
-# Shared with the llama_cpp role: same ROCm/HIP server image.
-knowline_image_ref: "{{ llama_cpp_image_ref | default('ghcr.io/ggml-org/llama.cpp:server-rocm') }}"
-
 # --- Host paths and service identity -----------------------------------------
 knowline_user: matthew
 knowline_group: matthew
 knowline_home: /opt/knowline
 knowline_models_dir: "{{ knowline_home }}/models"
-knowline_container_models_dir: /models
-knowline_container_name: knowline
 knowline_service_name: knowline
-knowline_container_port: 8080
+# Deploy + enable + start by default; false rewrites the unit only.
+knowline_enabled: true
 
 # --- Host-side GPU access ------------------------------------------------------
 # Mirrors the llama_cpp role; same AMD Strix Halo box.
@@ -74,7 +74,7 @@ knowline_port: 8002
 knowline_api_key: ""
 
 # --- Preflight -------------------------------------------------------------------
-# Q4_K_S is 2.5 GB; image already pulled by the llama_cpp role.
+# Q4_K_S is 2.5 GB; the llama.cpp build is shared with the llama_cpp role.
 knowline_model_disk_gb: 3
 knowline_disk_headroom_gb: 2
 

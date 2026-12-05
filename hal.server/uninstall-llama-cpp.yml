@@ -1,0 +1,70 @@
+---
+# Remove the llama-cpp.yml services and their model weights.
+# The llama.cpp source/build/install tree under {{ llama_cpp_home }} is shared
+# with other plays (inkling, knowline, thinkingcap), so it is intentionally kept.
+# Likewise, unrelated files under the shared models directory are untouched.
+#
+#   ansible-playbook uninstall-llama-cpp.yml -K
+
+- name: Uninstall llama.cpp services and their model weights
+  hosts: llama_cpp
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Stop and disable llama.cpp services
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: false
+        state: stopped
+      loop:
+        - "{{ llama_cpp_service_name | default('llama-cpp') }}"
+        - "{{ llama_cpp_kev_service_name | default('kev-4b') }}"
+        - "{{ llama_cpp_qwen35_service_name | default('qwen3-5') }}"
+        - "{{ llama_cpp_qwen435_service_name | default('qwen4-35b') }}"
+      failed_when: false
+
+    - name: Remove llama.cpp service unit files
+      ansible.builtin.file:
+        path: "/etc/systemd/system/{{ item }}.service"
+        state: absent
+      loop:
+        - "{{ llama_cpp_service_name | default('llama-cpp') }}"
+        - "{{ llama_cpp_kev_service_name | default('kev-4b') }}"
+        - "{{ llama_cpp_qwen35_service_name | default('qwen3-5') }}"
+        - "{{ llama_cpp_qwen435_service_name | default('qwen4-35b') }}"
+      notify: Reload systemd
+
+    - name: Remove only the model directories managed by this play
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ llama_cpp_model_dir }}"
+        - "{{ llama_cpp_decision_model_dir }}"
+        - "{{ llama_cpp_qwen35_model_dir }}"
+        - "{{ llama_cpp_qwen435_model_dir }}"
+
+    - name: Remove managed firewall rules when firewall management is enabled
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+        src: "{{ llama_cpp_firewall_source }}"
+        state: absent
+      loop:
+        - "{{ llama_cpp_port }}"
+        - "{{ llama_cpp_kev_port }}"
+        - "{{ llama_cpp_qwen35_port }}"
+        - "{{ llama_cpp_qwen435_port }}"
+      when: llama_cpp_manage_firewall | default(false) | bool
+      failed_when: false
+
+    - name: Reload systemd and forget removed units
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true

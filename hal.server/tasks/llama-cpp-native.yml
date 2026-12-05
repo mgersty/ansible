@@ -1,0 +1,116 @@
+# ---------------------------------------------------------------------------
+# Build and install llama.cpp natively (ROCm/HIP) on the host.
+#
+# Shared by llama-cpp.yml, inkling.yml, knowline.yml and thinkingcap.yml.
+# Replaces the old "pull ghcr.io/ggml-org/llama.cpp:server-rocm" step: the
+# host ships the ROCm userspace and a compiler toolchain, so the pinned
+# commit is built once and every service unit execs the same binary from
+# {{ llama_cpp_install_dir }}/bin/llama-server.
+#
+# Idempotency: the git task only touches the checkout when
+# llama_cpp_commit is not already current, and configure/build/install run
+# only when the install marker (commit + GPU arch) does not match. The
+# marker is written last, so an interrupted build simply rebuilds.
+#
+# All build tasks run as {{ llama_cpp_user }} (become: false): the source,
+# build and install trees stay under {{ llama_cpp_home }}, which the
+# operator owns.
+# ---------------------------------------------------------------------------
+
+- name: Install build dependencies
+  ansible.builtin.apt:
+    name: "{{ llama_cpp_build_packages + [llama_cpp_rocm_dev_package] }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  tags: [build]
+
+- name: Ensure the source and install directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ llama_cpp_user }}"
+    group: "{{ llama_cpp_group }}"
+    mode: "0755"
+  loop:
+    - "{{ llama_cpp_src_dir }}"
+    - "{{ llama_cpp_install_dir }}"
+  become: false
+  tags: [build]
+
+- name: Check out the pinned llama.cpp commit
+  ansible.builtin.git:
+    repo: "{{ llama_cpp_repo_url }}"
+    dest: "{{ llama_cpp_src_dir }}"
+    version: "{{ llama_cpp_commit }}"
+  become: false
+  tags: [build]
+  register: llama_cpp_checkout
+
+- name: Read the install marker
+  ansible.builtin.slurp:
+    src: "{{ llama_cpp_install_dir }}/BUILD_COMMIT"
+  register: llama_cpp_install_marker
+  failed_when: false
+  changed_when: false
+  become: false
+  tags: [build]
+
+- name: Determine whether a build is needed
+  ansible.builtin.set_fact:
+    llama_cpp_needs_build: >-
+      {{ (llama_cpp_checkout is changed)
+         or (llama_cpp_install_marker.content | b64decode | default('')
+             != (llama_cpp_commit ~ ' ' ~ llama_cpp_hip_arch)) }}
+  tags: [build]
+
+- name: Configure the llama.cpp build (ROCm/HIP)
+  ansible.builtin.command:
+    # String form (not a list): a cmd list containing any Jinja expression is
+    # stringified by Ansible and mis-executed. The command module splits on
+    # whitespace without a shell, so keep every -D arg whitespace-free; the
+    # literal $ORIGIN is exactly what CMake wants in the install rpath
+    # (keeps the bin/ -> lib/ link without LD_LIBRARY_PATH).
+    cmd: >-
+      cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      -DGGML_HIP=ON -DCMAKE_HIP_ARCHITECTURES={{ llama_cpp_hip_arch }}
+      -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+      -DCMAKE_INSTALL_RPATH=$ORIGIN/../lib
+    chdir: "{{ llama_cpp_src_dir }}"
+  # Tests and examples are not needed by the services; building them only
+  # slows the build and breaks `cmake --install` when only llama-server is
+  # requested.
+  become: false
+  when: llama_cpp_needs_build | bool
+  tags: [build]
+  timeout: 600
+
+- name: Build llama.cpp (llama-server and companion tools)
+  ansible.builtin.command:
+    cmd: "cmake --build build -j{{ ansible_processor_vcpus | default(8) }}"
+    chdir: "{{ llama_cpp_src_dir }}"
+  become: false
+  when: llama_cpp_needs_build | bool
+  tags: [build]
+  timeout: 7200
+  # The full default target (not just --target llama-server) so that
+  # `cmake --install` finds every tool it installs.
+
+- name: Install llama.cpp (llama-server and shared libraries)
+  ansible.builtin.command:
+    cmd: "cmake --install build --prefix {{ llama_cpp_install_dir }}"
+    chdir: "{{ llama_cpp_src_dir }}"
+  become: false
+  when: llama_cpp_needs_build | bool
+  tags: [build]
+
+- name: Record the install marker
+  ansible.builtin.copy:
+    content: "{{ llama_cpp_commit ~ ' ' ~ llama_cpp_hip_arch }}\n"
+    dest: "{{ llama_cpp_install_dir }}/BUILD_COMMIT"
+    owner: "{{ llama_cpp_user }}"
+    group: "{{ llama_cpp_group }}"
+    mode: "0644"
+  become: false
+  when: llama_cpp_needs_build | bool
+  tags: [build]

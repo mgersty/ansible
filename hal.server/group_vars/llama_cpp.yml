@@ -4,24 +4,45 @@
 # Same box as the (retired) vllm group -- see group_vars/vllm.yml for why we
 # moved off vLLM.
 #
-# Backend: ROCm/HIP. The host is provisioned separately with ROCm userspace;
-# this role checks for /dev/kfd and DRM render-node access and passes those
-# devices to the container. Use an image explicitly built with the HIP backend.
+# Backend: ROCm/HIP, built natively on the host (2026-12 migration off
+# Docker). The host is provisioned with the ROCm userspace and a compiler
+# toolchain; the play checks for /dev/kfd and DRM render-node access, then
+# builds llama.cpp for the local GPU and installs it under {{ llama_cpp_home }}.
+# Every service unit execs the same host-built llama-server binary.
 # ---------------------------------------------------------------------------
 
-# --- Image ------------------------------------------------------------------
-llama_cpp_image_repo: "ghcr.io/ggml-org/llama.cpp"
-# Override with the verified HIP-enabled llama.cpp image tag for this target.
-llama_cpp_image_tag: "server-rocm"
-# The old pinned digest was verified for the Vulkan image. Keep tag-based
-# resolution until a ROCm/HIP image digest is independently verified.
-llama_cpp_image_digest: ""
-llama_cpp_image_pin_digest: false
-
-llama_cpp_image_ref: >-
-  {{ llama_cpp_image_repo ~ '@' ~ llama_cpp_image_digest
-     if llama_cpp_image_pin_digest | bool
-     else llama_cpp_image_repo ~ ':' ~ llama_cpp_image_tag }}
+# --- Native llama.cpp build (replaces the Docker image, 2026-12) ------------
+# The services no longer run in containers. The build is shared by the
+# llama-cpp, inkling, knowline and thinkingcap plays via
+# tasks/llama-cpp-native.yml and is idempotent: it rebuilds only when the
+# pinned commit (or GPU arch) changes.
+llama_cpp_repo_url: "https://github.com/ggml-org/llama.cpp"
+# Pinned to the v1.1.1 version-bump commit -- the exact source the old
+# ghcr.io/ggml-org/llama.cpp:server-rocm image (build 12977) on this host was
+# built from, so the migration is a drop-in swap. Bump to a newer tag or
+# commit when a feature or fix is needed (keep it at or after the
+# llama_cpp_min_build floor below).
+llama_cpp_commit: "1579b0254"
+# The build and install run as the service operator, not root, so the
+# /opt/llama-cpp tree keeps a single owner.
+llama_cpp_user: matthew
+llama_cpp_group: matthew
+llama_cpp_src_dir: "{{ llama_cpp_home }}/src"
+llama_cpp_install_dir: "{{ llama_cpp_home }}/llama.cpp"
+llama_cpp_server_bin: "{{ llama_cpp_install_dir }}/bin/llama-server"
+# Compile the HIP kernels for this host's GPU only (a full-arch build is what
+# made the old image 30 GB).
+llama_cpp_hip_arch: "gfx1151"
+# The host ships the ROCm runtime (amdrocm-*10.1); the build additionally
+# needs the dev metapackage carrying the hip/hipblas/rocblas CMake configs.
+llama_cpp_rocm_dev_package: "amdrocm-core-dev10.1-gfx1151"
+llama_cpp_build_packages:
+  - build-essential
+  - cmake
+  - ninja-build
+  - git
+  - ca-certificates
+  - curl
 
 # --- Service mode -------------------------------------------------------------
 # Four separate llama.cpp services, one per model (split from the 2026-11
@@ -31,18 +52,17 @@ llama_cpp_image_ref: >-
 #                            (TypeSafe System 1), :8003
 #   qwen3-5      Qwen3.5-4B   small chat + vision model (OpenAI endpoints), :8004
 #   qwen4-35b    Qwen4-35B-A3B MoE chat + vision model (OpenAI endpoints), :8006
-# Each service is its own container and systemd unit; all four use the same
-# ROCm/HIP image and shared {{ llama_cpp_home }}. llama-cpp, qwen3-5 and
-# qwen4-35b all use the GPU; Ansible starts only llama_cpp_active_service and
-# stops the other GPU services. kev-4b is a CPU-only decision endpoint and
-# stays available.
+# Each service is its own systemd unit; all four exec the same host-built
+# llama-server (ROCm/HIP) and share {{ llama_cpp_home }}. llama-cpp, qwen3-5
+# and qwen4-35b all use the GPU; Ansible starts only llama_cpp_active_service
+# and stops the other GPU services. kev-4b is a CPU-only decision endpoint
+# and stays available.
 # /v1/systemone landed in llama.cpp build b11361 (PR ggml-org/llama.cpp#29818);
 # decision models are identified by GGUF metadata ({arch}.decision.type), so the
 # chat model alone cannot answer them -- a decision model must be served too.
-# Oldest llama.cpp build any service in this playbook needs; the image task
-# pulls a refresh if the local image predates it. The server-rocm tag is
-# rolling, so a fresh pull is enough -- no tag change needed. The floor is the
-# Qwen4 (qwen4exp) architecture support the qwen4-35b service needs
+# Oldest llama.cpp build any service in this playbook needs. The pinned
+# llama_cpp_commit must be at or after this floor. The floor is the Qwen4
+# (qwen4exp) architecture support the qwen4-35b service needs
 # (ggml-org/llama.cpp#33626, merged 2026-12-03 -> b12958). It also covers
 # /v1/systemone for kev-4b (ggml-org/llama.cpp#29818, b11361) and the qwen35
 # architecture for qwen3-5 (ggml-org/llama.cpp#19468, merged 2026-02-10).
@@ -50,48 +70,28 @@ llama_cpp_min_build: 12958
 
 # --- Host paths and service identity ----------------------------------------
 # llama-cpp service (chat model; keeps the original name and port).
-llama_cpp_container_name: llama-cpp
 llama_cpp_service_name: llama-cpp
-# kev-4b service (decision model; second container on its own port).
+# kev-4b service (decision model; second service on its own port).
 llama_cpp_kev_service_name: kev-4b
-llama_cpp_kev_container_name: kev-4b
-# qwen3-5 service (Qwen3.5-4B small chat + vision model; third container on
+# qwen3-5 service (Qwen3.5-4B small chat + vision model; third service on
 # its own port).
 llama_cpp_qwen35_service_name: qwen3-5
-llama_cpp_qwen35_container_name: qwen3-5
-# qwen4-35b service (Qwen4-35B-A3B MoE chat + vision model; fourth container
+# qwen4-35b service (Qwen4-35B-A3B MoE chat + vision model; fourth service
 # on its own port). :8005 belongs to the inkling playbook.
 llama_cpp_qwen435_service_name: qwen4-35b
-llama_cpp_qwen435_container_name: qwen4-35b
 llama_cpp_home: /opt/llama-cpp
 llama_cpp_models_dir: "{{ llama_cpp_home }}/models"
 # Weights live in a per-model subdirectory (directory name = served id). Each
-# service mounts {{ llama_cpp_models_dir }} at /models and names its own files
-# explicitly; unrelated GGUFs in the models dir (retired quants, the
-# thinkingcap/ subdirectory) are simply not mounted as --model.
+# service names its own files in that directory explicitly; unrelated GGUFs in
+# the models dir (retired quants, the thinkingcap/ subdirectory) are simply
+# not pointed at with --model.
 llama_cpp_served_dir: "{{ llama_cpp_models_dir }}/served"
-llama_cpp_container_models_dir: /models
-llama_cpp_container_model_dir: "{{ llama_cpp_container_models_dir }}/served/{{ llama_cpp_served_model_name }}"
-llama_cpp_kev_container_model_dir: "{{ llama_cpp_container_models_dir }}/served/{{ llama_cpp_decision_model_name }}"
-llama_cpp_qwen35_container_model_dir: "{{ llama_cpp_container_models_dir }}/served/{{ llama_cpp_qwen35_served_model_name }}"
-llama_cpp_qwen435_container_model_dir: "{{ llama_cpp_container_models_dir }}/served/{{ llama_cpp_qwen435_served_model_name }}"
-
-# --- Docker ------------------------------------------------------------------
-# Shared with the vllm role. If both roles run on the same fresh host, either
-# can install Docker first; the apt tasks are idempotent.
-llama_cpp_install_docker: true
-docker_apt_packages:
-  - docker-ce
-  - docker-ce-cli
-  - containerd.io
-  - docker-buildx-plugin
-docker_group_users:
-  - matthew
 
 # --- Host-side GPU access ----------------------------------------------------
 # /dev/kfd is normally owned by render; render nodes may use render or video.
-# Add the service operator to both groups on the host and pass their numeric
-# GIDs to Docker. Existing sessions need a new login for group changes.
+# The systemd services run as root and reach the devices directly; the group
+# membership below is for interactive CLI use (manual llama-server runs).
+# Existing sessions need a new login for group changes.
 llama_cpp_device_groups:
   - render
   - video
@@ -105,11 +105,10 @@ llama_cpp_device_group_users:
 # separate Q4_0 MTP draft head. (Downgraded from UD-Q8_K_XL on 2026-11-22 to
 # halve the weights' memory footprint; quality trade-off accepted.) Per
 # https://unsloth.ai/docs/models/qwen3.8#run-qwen3.8-in-llama.cpp -- that
-# guide's build-from-source instructions are for a bare CUDA box; we use the
-# equivalent official Docker image instead, consistent with how this repo runs
-# vLLM, and because the host is meant to carry Docker and nothing else. The
-# unsloth guide's model choice and download URLs are what we follow here; its
-# llama.cpp build/install steps are not applicable to this host.
+# guide's build-from-source instructions are for a bare CUDA box; we build
+# the equivalent ROCm/HIP binary natively on this host instead (see the
+# native build section above) and keep the host free of anything else. The
+# unsloth guide's model choice and download URLs are what we follow here.
 #
 # The IQ1_XXXS / "iq1-narrow" fork mentioned in that guide is only needed for
 # the 2.4T-A95B variant's most extreme quant -- not used here. IQ2_S/IQ2_XXS
@@ -295,8 +294,9 @@ llama_cpp_extra_args:
   - "--metrics"   # prometheus endpoint (present on the hal unit since 2026-11; kept here so the repo matches the deployment)
 
 # --- Preflight ------------------------------------------------------------
-# Image is tiny compared to vLLM's; the model weights dominate.
-llama_cpp_image_disk_gb: 2
+# Source checkout + build tree footprint (the 30 GB Docker image is gone);
+# the model weights dominate.
+llama_cpp_build_disk_gb: 4
 # Target (17.7 GB) + MTP draft head (1.37 GB) + mmproj (0.885 GB), rounded up.
 llama_cpp_model_disk_gb: 22
 # Kev-4B-Q4_K_M is 3.03 GB.
@@ -307,7 +307,6 @@ llama_cpp_qwen35_model_disk_gb: 4
 llama_cpp_qwen435_model_disk_gb: 64
 llama_cpp_disk_headroom_gb: 10
 
-# Open the API port with ufw, if ufw is installed and active. Same caveat as
-# the vllm role: Docker's own iptables rules bypass ufw for published ports.
+# Open the API port with ufw, if ufw is installed and active.
 llama_cpp_manage_firewall: true
 llama_cpp_firewall_source: "10.1.1.0/24"

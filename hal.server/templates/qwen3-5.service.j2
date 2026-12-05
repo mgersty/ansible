@@ -2,25 +2,17 @@
 [Unit]
 Description=llama.cpp API server ({{ llama_cpp_qwen35_served_model_name }}, ROCm/HIP)
 Documentation=https://github.com/ggml-org/llama.cpp
-Requires=docker.service
-After=docker.service network-online.target
+After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=exec
-ExecStartPre=-/usr/bin/docker rm -f {{ llama_cpp_qwen35_container_name }}
-ExecStart=/usr/bin/docker run --rm --name {{ llama_cpp_qwen35_container_name }} \
-    --device /dev/kfd \
-    --device {{ llama_cpp_render_node }} \
-{% for gid in llama_cpp_device_gids %}    --group-add {{ gid }} \
-{% endfor %}    --publish {{ llama_cpp_bind_host }}:{{ llama_cpp_qwen35_port }}:8080 \
-    --volume {{ llama_cpp_models_dir }}:{{ llama_cpp_container_models_dir }} \
-    {{ llama_cpp_image_ref }} \
-    --model {{ llama_cpp_qwen35_container_model_dir }}/{{ llama_cpp_qwen35_model_file }} \
-{% if llama_cpp_qwen35_model_mmproj_file | default('') | length > 0 %}    --mmproj {{ llama_cpp_qwen35_container_model_dir }}/{{ llama_cpp_qwen35_model_mmproj_file }} \
+ExecStart={{ llama_cpp_server_bin }} \
+    --model {{ llama_cpp_qwen35_model_dir }}/{{ llama_cpp_qwen35_model_file }} \
+{% if llama_cpp_qwen35_model_mmproj_file | default('') | length > 0 %}    --mmproj {{ llama_cpp_qwen35_model_dir }}/{{ llama_cpp_qwen35_model_mmproj_file }} \
 {% endif %}    --alias {{ llama_cpp_qwen35_served_model_name }} \
-    --host 0.0.0.0 \
-    --port 8080 \
+    --host {{ llama_cpp_bind_host }} \
+    --port {{ llama_cpp_qwen35_port }} \
     --ctx-size {{ llama_cpp_qwen35_ctx_size }} \
     --gpu-layers {{ llama_cpp_qwen35_gpu_layers }} \
     --flash-attn {{ llama_cpp_flash_attn }} \
@@ -28,8 +20,6 @@ ExecStart=/usr/bin/docker run --rm --name {{ llama_cpp_qwen35_container_name }} 
     --reasoning-format {{ llama_cpp_reasoning_format }}{% if llama_cpp_api_key | length > 0 %} \
     --api-key {{ llama_cpp_api_key }}{% endif %}{% for arg in llama_cpp_extra_args %} \
     {{ arg }}{% endfor %}
-
-ExecStop=/usr/bin/docker stop --time 30 {{ llama_cpp_qwen35_container_name }}
 
 # 4B model: cold load is seconds; 300s is generous headroom for a cold weight
 # read from disk (same allowance as the other units). Only one GPU service
